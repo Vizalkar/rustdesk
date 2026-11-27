@@ -744,6 +744,8 @@ fn run(vs: VideoService) -> ResultType<()> {
         capture_height,
     );
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
+    #[cfg(target_os = "linux")]
+    let mut damage = new_damage_watcher(vs.source.is_monitor());
 
     while sp.ok() {
         #[cfg(windows)]
@@ -815,6 +817,10 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
+        #[cfg(target_os = "linux")]
+        if let Some(w) = damage.as_mut() {
+            w.clear();
+        }
         let res = match c.frame(spf) {
             Ok(frame) => {
                 repeat_encode_counter = 0;
@@ -898,6 +904,8 @@ fn run(vs: VideoService) -> ResultType<()> {
             Err(err) => Err(err),
         };
 
+        #[cfg(target_os = "linux")]
+        let idle = matches!(&res, Err(e) if e.kind() == WouldBlock);
         match res {
             Err(ref e) if e.kind() == WouldBlock => {
                 #[cfg(windows)]
@@ -1025,11 +1033,26 @@ fn run(vs: VideoService) -> ResultType<()> {
         // may need to enable frame(timeout)
         log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
         if elapsed < spf {
+            #[cfg(target_os = "linux")]
+            if let (true, Some(w)) = (idle, damage.as_mut()) {
+                w.wait(spf - elapsed);
+                continue;
+            }
             std::thread::sleep(spf - elapsed);
         }
     }
 
     Ok(())
+}
+
+// After an unchanged frame, capture as soon as X reports a redraw instead of at the next tick.
+// The fps cap still holds: this only shortens waits that follow a frame that was not sent.
+#[cfg(target_os = "linux")]
+fn new_damage_watcher(is_monitor: bool) -> Option<scrap::x11::DamageWatcher> {
+    if !is_monitor || !is_x11() || std::env::var("RUSTDESK_X11_DAMAGE").as_deref() == Ok("0") {
+        return None;
+    }
+    scrap::x11::DamageWatcher::new()
 }
 
 struct Raii {
